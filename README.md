@@ -14,6 +14,10 @@
 
 </div>
 
+> [!NOTE]
+> Made with the help of AI (Anthropic's Claude, GitHub Copilot).
+> Mistakes can still happen: please [tell us](https://github.com/derlocke-ng/kiwi-gen/issues).
+
 ## 🚀 Live Demo
 
 Try the live demo directly in your browser: [Kiwi Key Generator](https://derlocke-ng.github.io/kiwi-gen/)
