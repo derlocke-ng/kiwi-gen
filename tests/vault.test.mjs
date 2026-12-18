@@ -1,4 +1,4 @@
-// The vault tab with the real crypto, in two "tabs" that share one localStorage. Run: node --test tests/
+// The vault tab with the real crypto, in two "tabs" that share one localStorage. Run: node --test tests/vault.test.mjs
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
