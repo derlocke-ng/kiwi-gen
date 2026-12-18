@@ -6,7 +6,15 @@ const Vault = (() => {
   const STORAGE_KEY = 'kiwi-gen-vault';
   let session = null; // { key, salt, iterations } while unlocked
   let items = [];
+  let seen = null;    // the stored blob that `items` are from; another one there: another tab wrote it
+  let unsaved = false; // `items` hold something the browser refused to store
+  let turn = Promise.resolve();
+  let renders = 0;
   const summaries = new Map(); // item id -> summary, computed lazily
+
+  const LOCKED = 'The vault was locked meanwhile: nothing was changed.';
+  const CHANGED = 'The vault in this browser was replaced, deleted or got another password in another tab. ' +
+    'Nothing was saved. Export this one if you need it, then lock and unlock.';
 
   // localStorage can be unavailable (private windows, blocked storage); the vault then only lives in memory.
   const storage = {
@@ -18,11 +26,69 @@ const Vault = (() => {
   const exists = () => !!storage.get();
   const isUnlocked = () => !!session;
 
-  async function persist() {
-    const sealed = await Kiwi.sealVault(session, { version: 1, items });
-    if (!storage.set(sealed)) showNotification('Could not save to browser storage. Export the vault to keep your changes.', 'error');
+  // One writer at a time, in all tabs where the browser can (Web Locks), else in this one.
+  function alone(work) {
+    const run = () => (navigator.locks
+      ? navigator.locks.request(STORAGE_KEY, work).catch(e => { if (e.name === 'SecurityError') return work(); throw e; })
+      : work());
+    const mine = turn.then(run, run);
+    turn = mine.catch(() => {});
+    return mine;
+  }
+
+  // The items as they are now: this tab's, or the newer ones another tab stored. null: those cannot be read with this key.
+  async function current(mine) {
+    const stored = storage.get();
+    if (stored === seen) return { stored, list: items };
+    const data = stored && !unsaved ? await Kiwi.rereadVault(mine, stored) : null;
+    return data && { stored, list: data.items || [] };
+  }
+
+  // Every change of an open vault: `change` gets the newest items and returns the new ones. Nothing is stored and nothing
+  // changes here when the vault was locked or another tab wrote meanwhile. `next`: the session to go on with (a new password).
+  function commit(change, mine = session, next = mine) {
+    return alone(async () => {
+      if (!mine || session !== mine) throw new Error(LOCKED);
+      const now = await current(mine);
+      if (!now) throw new Error(CHANGED);
+      const list = change(structuredClone(now.list));
+      const sealed = await Kiwi.sealVault(next, { version: 1, items: list });
+      if (session !== mine) throw new Error(LOCKED);
+      if (storage.get() !== now.stored) throw new Error(CHANGED);
+      take(next, list, storage.set(sealed) ? sealed : now.stored, sealed);
+    });
+  }
+
+  function take(newSession, list, stored, sealed) {
+    session = newSession;
+    items = list;
+    seen = stored;
+    unsaved = stored !== sealed;
+    summaries.clear();
+    if (unsaved) showNotification('Could not save to browser storage. Export the vault to keep your changes.', 'error');
     render();
-    return sealed;
+  }
+
+  // A vault that takes the place of the one in this browser (`before`: what was stored when that was decided).
+  async function replaceStored(newSession, list, before) {
+    const sealed = await Kiwi.sealVault(newSession, { version: 1, items: list });
+    await alone(async () => {
+      if (storage.get() !== before) { render(); throw new Error('Another tab changed the vault in this browser meanwhile: nothing was replaced.'); }
+      take(newSession, list, storage.set(sealed) ? sealed : before, sealed);
+    });
+  }
+
+  // Another tab wrote: show its items here too.
+  async function follow() {
+    const mine = session;
+    if (!mine) return render();
+    const now = await current(mine);
+    if (session !== mine) return;
+    if (!now) return showNotification(CHANGED, 'error');
+    items = now.list;
+    seen = now.stored;
+    summaries.clear();
+    render();
   }
 
   function readPasswords(id1, id2) {
@@ -32,10 +98,10 @@ const Vault = (() => {
   }
 
   async function create() {
-    session = await Kiwi.createVaultSession(readPasswords('vault-new-password', 'vault-new-password2'));
-    items = [];
+    if (exists()) { render(); throw new Error('There is a vault in this browser already: unlock it.'); }
+    const fresh = await Kiwi.createVaultSession(readPasswords('vault-new-password', 'vault-new-password2'));
+    await replaceStored(fresh, [], null);
     $('vault-new-password').value = $('vault-new-password2').value = '';
-    await persist();
     showNotification('Vault created. New keys and certificates will be saved to it.', 'success');
   }
 
@@ -43,10 +109,9 @@ const Vault = (() => {
     const stored = storage.get();
     if (!stored) throw new Error('No vault is stored in this browser.');
     const opened = await Kiwi.openVault(stored, $('vault-password').value);
-    session = opened.session;
-    items = opened.data.items || [];
+    if (storage.get() !== stored) throw new Error('Another tab changed the vault meanwhile: unlock it again.');
     $('vault-password').value = '';
-    render();
+    take(opened.session, opened.data.items || [], stored, stored);
     showNotification(`Vault unlocked (${items.length} items)`, 'success');
   }
 
@@ -54,20 +119,22 @@ const Vault = (() => {
   async function openFile() {
     const file = $('vault-open-file').files[0];
     if (!file) throw new Error('Choose a vault file.');
-    if (exists() && !confirm('Replace the vault stored in this browser with this file?')) return;
+    const before = storage.get();
+    if (before && !confirm('Replace the vault stored in this browser with this file?')) return;
     const opened = await Kiwi.openVault(await file.text(), $('vault-open-password').value);
-    session = opened.session;
-    items = opened.data.items || [];
+    await replaceStored(opened.session, opened.data.items || [], before);
     $('vault-open-password').value = '';
     $('vault-open-file').value = '';
-    await persist();
     showNotification(`Vault opened (${items.length} items)`, 'success');
   }
 
   function lock() {
     session = null;
     items = [];
+    seen = null;
+    unsaved = false;
     summaries.clear();
+    $('vault-list').replaceChildren(); // opened items show private keys: not left in the page
     render();
     showNotification('Vault locked', 'info');
   }
@@ -78,25 +145,39 @@ const Vault = (() => {
     lock();
   }
 
+  // Only reads: the newest items, or this tab's own when those in the browser cannot be read with this password.
   async function exportFile() {
-    const sealed = await persist();
+    const mine = session;
+    if (!mine) throw new Error(LOCKED);
+    const now = await current(mine);
+    const sealed = await Kiwi.sealVault(mine, { version: 1, items: now ? now.list : items });
+    if (session !== mine) throw new Error(LOCKED);
+    if (!now) showNotification('Exported what this tab has. The vault in this browser is another one now.', 'info');
     downloadFile(`kiwi-vault-${new Date().toISOString().slice(0, 10)}.kiwi.json`, sealed);
   }
 
   async function changePassword() {
+    const mine = session;
     const fresh = await Kiwi.createVaultSession(readPasswords('vault-change-password', 'vault-change-password2'));
-    session = fresh;
+    await commit(list => list, mine, fresh);
     $('vault-change-password').value = $('vault-change-password2').value = '';
-    await persist();
     showNotification('Master password changed. Exported copies keep their old password.', 'success');
   }
 
-  async function add(newItems) {
-    items.push(...newItems);
-    await persist();
+  // The number of items that were new to the vault.
+  async function add(newItems, mine) {
+    let count = 0;
+    await commit(list => {
+      const known = new Set(list.map(i => i.id));
+      const fresh = newItems.filter(i => !known.has(i.id));
+      count = fresh.length;
+      return [...list, ...fresh];
+    }, mine);
+    return count;
   }
 
   async function importExisting() {
+    const mine = session;
     const text = $('vault-import-text').value;
     const file = $('vault-import-file').files[0];
     const passphrase = $('vault-import-passphrase').value;
@@ -107,16 +188,14 @@ const Vault = (() => {
       const asText = new TextDecoder().decode(input);
       if (Kiwi.isVaultFile(asText)) {
         const other = await Kiwi.openVault(asText, passphrase);
-        const known = new Set(items.map(i => i.id));
-        const fresh = (other.data.items || []).filter(i => !known.has(i.id));
-        await add(fresh);
+        const count = await add(other.data.items || [], mine);
         clearImportForm();
-        showNotification(`Merged ${fresh.length} new items from the vault file`, 'success');
+        showNotification(`Merged ${count} new items from the vault file`, 'success');
         return;
       }
     }
     const found = await Kiwi.importItems(input, passphrase);
-    await add(found);
+    await add(found, mine);
     clearImportForm();
     showNotification(`Added ${found.length} item${found.length === 1 ? '' : 's'} to the vault`, 'success');
   }
@@ -127,8 +206,11 @@ const Vault = (() => {
 
   // Called by the generator tabs. Returns true when the item went into the vault.
   async function store(makeItem) {
-    if (!session) return false;
-    await add([await makeItem()]);
+    const mine = session;
+    if (!mine) return false;
+    const item = await makeItem();
+    if (session !== mine) return false; // locked meanwhile: the caller says that it is not saved
+    await add([item], mine);
     return true;
   }
 
@@ -147,6 +229,7 @@ const Vault = (() => {
 
   async function render() {
     const unlocked = isUnlocked();
+    const mine = ++renders;
     $('vault-locked').hidden = unlocked;
     $('vault-unlocked').hidden = !unlocked;
     $('vault-create').hidden = exists();
@@ -155,6 +238,7 @@ const Vault = (() => {
     $('vault-open-title').textContent = exists() ? 'Or open a different vault file (replaces this one)' : 'Or open a vault file';
 
     const rows = unlocked ? await Promise.all(items.map(async item => ({ item, s: await summary(item) }))) : [];
+    if (mine !== renders) return; // locked or changed while this was worked out: a newer one draws
     rows.sort((a, b) => (KIND_ORDER[a.s.label] ?? 9) - (KIND_ORDER[b.s.label] ?? 9) || a.item.name.localeCompare(b.item.name));
     renderPickers(rows);
     if (!unlocked) return;
@@ -162,7 +246,7 @@ const Vault = (() => {
     const expiring = rows.filter(r => r.s.expires && r.s.expires - Date.now() < 30 * 86400000).length;
     $('vault-status').textContent = `${items.length} item${items.length === 1 ? '' : 's'}` +
       (expiring ? ` · ${expiring} expired or expiring within 30 days` : '') +
-      (storage.get() ? ' · saved in this browser' : ' · not saved in this browser, export to keep it');
+      (storage.get() && !unsaved ? ' · saved in this browser' : ' · not saved in this browser, export to keep it');
 
     const query = $('vault-search').value.trim().toLowerCase();
     const list = $('vault-list');
@@ -215,9 +299,7 @@ const Vault = (() => {
     });
     remove.addEventListener('click', () => busy(remove, async () => {
       if (!confirm(`Delete "${item.name}" from the vault?${s.hasPrivateKey ? ' Its private key will be gone unless you exported it.' : ''}`)) return;
-      items = items.filter(i => i.id !== item.id);
-      summaries.delete(item.id);
-      await persist();
+      await commit(list => list.filter(i => i.id !== item.id));
       showNotification(`Deleted "${item.name}"`, 'info');
     }));
     if (isOpen) busy(toggle, () => renderDetails(item, s, details)).then(() => { toggle.textContent = 'Close'; });
@@ -244,8 +326,12 @@ const Vault = (() => {
     save.addEventListener('click', () => busy(save, async () => {
       const name = nameInput.value.trim();
       if (!name) throw new Error('The name cannot be empty.');
-      Object.assign(items.find(i => i.id === item.id), { name, notes: notes.value });
-      await persist();
+      await commit(list => {
+        const target = list.find(i => i.id === item.id);
+        if (!target) throw new Error(`"${item.name}" was deleted in another tab.`);
+        Object.assign(target, { name, notes: notes.value });
+        return list;
+      });
       showNotification('Saved', 'success');
     }));
     buttons.append(save);
@@ -333,6 +419,7 @@ const Vault = (() => {
       const item = pickedItem(e.target);
       if (item) $('sshcert-pubkey').value = item.publicKey.trim();
     });
+    window.addEventListener('storage', e => { if (e.key === STORAGE_KEY || e.key === null) follow(); });
     if (exists()) switchMode('vault-mode');
     render();
   });
