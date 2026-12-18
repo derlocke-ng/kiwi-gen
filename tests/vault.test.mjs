@@ -115,12 +115,17 @@ test('a tab with the old password says so, writes nothing and still exports its 
 
 test('creating a vault never replaces one that another tab made', async () => {
   const b = browser(), a = await b.open(), c = await b.open();
+  // c is still working out its key when a's vault is stored
+  const derive = c.Kiwi.createVaultSession;
+  let go;
+  const held = new Promise(r => { go = r; });
+  c.Kiwi.createVaultSession = async p => { await held; return derive(p); };
   const late = c.create('second password');
   await a.create('first password'); await a.add('one');
-  await late;
+  go(); await late;
   await c.create('second password');
   assert.equal(await b.stored('first password'), 'one');
-  assert.ok(c.errors().length >= 1);
+  assert.equal(c.errors().length, 2);
 });
 
 test('a key made while the vault is locked is reported as not saved', async () => {
