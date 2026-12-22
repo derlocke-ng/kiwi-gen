@@ -1451,6 +1451,18 @@ const Kiwi = (() => {
     return { session, data: JSON.parse(decodeUtf8(bytes(plain))) };
   }
 
+  // The vault in `text` read with the key of an open session: null when it has another password or is another vault.
+  async function rereadVault(session, text) {
+    try {
+      const file = JSON.parse(text);
+      if (file.salt !== toBase64(session.salt) || file.iterations !== session.iterations) return null;
+      const plain = await subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(file.iv) }, session.key, fromBase64(file.data));
+      return JSON.parse(decodeUtf8(bytes(plain)));
+    } catch {
+      return null;
+    }
+  }
+
   // Vault items share { id, kind, name, notes, created } plus, per kind:
   //   key      - SSH public key line, optional unencrypted OpenSSH private key; role 'ssh-ca' marks SSH CAs
   //   x509     - certificate PEM, optional PKCS#8 private key and the chain of issuer certificates above it
@@ -1620,7 +1632,7 @@ const Kiwi = (() => {
     generateSshKey, generateSshCA, loadSshCA, createSshCertificate,
     createCA, loadCA, issueCertificate, loadCsr, parseSubjectAltNames, fullChainPem,
     exportPrivateKey, exportPkcs12, certificatePem, inspect, randomPassphrase,
-    createVaultSession, sealVault, openVault, isVaultFile,
+    createVaultSession, sealVault, openVault, rereadVault, isVaultFile,
     keyItem, x509Item, sshCertItem, importItems, summarizeItem, itemDetails, caFromItem,
     // exposed for tests
     bcryptPbkdf, loadPrivateKey,
